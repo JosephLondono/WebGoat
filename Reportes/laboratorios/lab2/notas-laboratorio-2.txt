@@ -1,0 +1,161 @@
+LABORATORIO 2: PRUEBAS NEGATIVAS Y ESCANEO PASIVO CON ZAP
+Joseph Londoño
+
+Commit con las pruebas: https://github.com/JosephLondono/WebGoat/commit/e4a2d12070f7e13dc6c653c62e1d7b4ceb98b930
+
+Dónde está todo (en el repositorio):
+- Este reporte:   Reportes/laboratorios/lab2/notas-laboratorio-2.txt
+- Informe de ZAP: Reportes/laboratorios/lab2/informe-zap-webgoat.html
+- Las pruebas:    src/test/java/org/owasp/webgoat/container/users/AdminResetPasswordNegativeTest.java
+- Validación agregada: src/main/java/org/owasp/webgoat/container/users/AdminController.java
+Carpeta en GitHub: https://github.com/JosephLondono/WebGoat/tree/main/Reportes/laboratorios/lab2
+
+
+PARTE 1: PRUEBAS NEGATIVAS
+============================================================
+
+Endpoint elegido
+------------------------------------------------------------
+POST /WebGoat/service/admin/users/{usuario}/reset-password
+
+Es el endpoint de administración que le cambia la contraseña a un usuario y
+devuelve una temporal. Lo elegí porque es delicado: si alguien lo usa sin
+permiso, puede quedarse con la cuenta de cualquiera.
+
+Archivo de pruebas:
+src/test/java/org/owasp/webgoat/container/users/AdminResetPasswordNegativeTest.java
+
+Las pruebas arrancan la aplicación con su seguridad real (Spring Security),
+no una versión simplificada. Así se comprueba que los controles funcionan
+de verdad.
+
+
+Las 4 pruebas y qué control verifica cada una
+------------------------------------------------------------
+
+1. Autenticación: anonymousUser_isRejectedWith401
+   Qué hace:  llama al endpoint sin haber iniciado sesión.
+   Espera:    que responda 401 (no autorizado) y que no se cambie ninguna
+              contraseña.
+   Control:   la aplicación exige iniciar sesión para entrar a /service/admin.
+
+2. Autorización: regularUser_isRejectedWith403
+   Qué hace:  llama al endpoint con un usuario normal (rol WEBGOAT_USER).
+   Espera:    que responda 403 (prohibido) y que no se cambie nada.
+   Control:   solo el rol WEBGOAT_ADMIN puede usar el endpoint. Está en dos
+              lugares: en WebSecurityConfig y en el @PreAuthorize del
+              método.
+
+3. Validación de entradas: malformedUsername_isRejectedWith400
+   Qué hace:  un administrador manda como usuario  admin' OR '1'='1
+   Espera:    que responda 400 (petición inválida) y que la petición ni
+              siquiera llegue al servicio.
+   Control:   el nombre de usuario debe cumplir la misma regla del
+              registro: 6 a 45 caracteres, solo minúsculas, números o "-".
+   Nota:      este control NO existía. La prueba me mostró el hueco y lo
+              agregué en AdminController.
+
+4. Manejo de errores: internalError_doesNotLeakDetails
+   Qué hace:  simula que la base de datos falla con un mensaje interno
+              ("jdbc:hsqldb:file:/data/webgoat user=sa").
+   Espera:    que la respuesta sea genérica y no muestre ese mensaje ni una
+              contraseña.
+   Control:   el try/catch del endpoint atrapa el error y responde sin
+              detalles.
+
+
+Resultado normal
+------------------------------------------------------------
+Las 4 pruebas nuevas y las 11 que ya existían pasan (15 de 15).
+
+
+¿Fallan si quito el control?
+------------------------------------------------------------
+Quité cada control, corrí las pruebas y después dejé el código como estaba:
+
+- Quité la autenticación (dejé la ruta de admin abierta y quité el
+  @PreAuthorize): falló la prueba 1, que esperaba 401 y recibió 200.
+  También falló la 2, porque sin autenticación tampoco hay autorización.
+
+- Quité la autorización (bastaba con iniciar sesión, sin importar el rol):
+  falló la prueba 2, que esperaba 403 y recibió 200.
+
+- Quité la validación del nombre de usuario: falló la prueba 3, que
+  esperaba 400 y recibió 200.
+
+- Quité el try/catch del manejo de errores: falló la prueba 4, porque el
+  error interno con "jdbc..." llegó hasta el cliente.
+
+Dato curioso: si quito solo una de las dos capas de autorización
+(WebSecurityConfig o @PreAuthorize), las pruebas siguen pasando, porque la
+otra capa protege. Para que fallaran tuve que quitar las dos. Eso es
+"defensa en profundidad".
+
+Cada experimento se corrió con: mvnw test -Dtest=AdminResetPasswordNegativeTest
+
+
+PARTE 2: ESCANEO PASIVO CON ZAP
+============================================================
+
+Cómo lo configuré
+------------------------------------------------------------
+- WebGoat corriendo en mi máquina: http://127.0.0.1:8080/WebGoat
+- ZAP 2.17.0 con el proxy en el puerto 8090, porque el 8080 ya lo usa
+  WebGoat.
+- Navegué WebGoat a través del proxy de ZAP: registro de usuario, inicio de
+  sesión, menú y varias lecciones (HTTP Basics, SQL Injection, XSS, Path
+  Traversal, JWT, IDOR) y cierre de sesión.
+
+Resultado: 0 altas, 53 medias, 21 bajas y 14 informativas.
+
+
+Las 3 alertas que elegí
+------------------------------------------------------------
+
+1. Absence of Anti-CSRF Tokens (falta protección CSRF)
+   Riesgo:    Medio (OWASP A01:2025 Broken Access Control, CWE-352)
+   Evidencia: el formulario de login y los de las lecciones no traen token
+              CSRF:
+                <form action="/WebGoat/login" method='POST' ...>
+              Salió en 33 formularios. En el código se confirma:
+              WebSecurityConfig tiene  .csrf(csrf -> csrf.disable())
+   Qué pasa:  otra página web podría hacer que mi navegador, con mi sesión
+              abierta, envíe formularios a WebGoat sin que yo me dé cuenta.
+   Cómo lo corregiría: quitar el csrf.disable() para que Spring Security
+              ponga un token en cada formulario, y que el JavaScript lo
+              envíe en un encabezado (X-CSRF-TOKEN) en las llamadas AJAX.
+
+2. Missing Anti-clickjacking Header (falta protección contra clickjacking)
+   Riesgo:    Medio (OWASP A02:2025 Security Misconfiguration, CWE-1021)
+   Evidencia: la respuesta de GET /WebGoat/login no trae X-Frame-Options ni
+              la directiva frame-ancestors de CSP. Salió en 10 páginas. En
+              el código: WebSecurityConfig tiene
+              .headers(headers -> headers.disable())
+              Va de la mano con otra alerta: "Content Security Policy (CSP)
+              Header Not Set", también en 10 páginas.
+   Qué pasa:  otra página puede cargar WebGoat dentro de un iframe
+              invisible y engañar al usuario para que haga clic en botones
+              sin saberlo.
+   Cómo lo corregiría: quitar el headers.disable(). Con eso Spring Security
+              vuelve a mandar X-Frame-Options: DENY (o SAMEORIGIN) y
+              X-Content-Type-Options. Además, agregar una política CSP con
+              frame-ancestors 'self'.
+
+3. Cookie without SameSite Attribute (cookie de sesión sin SameSite)
+   Riesgo:    Bajo (OWASP A02:2025 Security Misconfiguration, CWE-1275)
+   Evidencia: Set-Cookie: JSESSIONID=2ADB4CF9...; Path=/WebGoat; HttpOnly
+              Tiene HttpOnly, pero no tiene SameSite ni Secure.
+   Qué pasa:  el navegador manda la cookie de sesión también en peticiones
+              que vienen de otros sitios, y eso facilita el ataque CSRF de
+              la alerta 1.
+   Cómo lo corregiría: en application.properties:
+                server.servlet.session.cookie.same-site=strict
+                server.servlet.session.cookie.secure=true   (cuando se use HTTPS)
+
+
+Archivos de evidencia
+------------------------------------------------------------
+Están en la carpeta Reportes/laboratorios/lab2 del repositorio:
+- informe-zap-webgoat.html: informe completo de ZAP, con todas las alertas
+  y su evidencia. Para verlo, descárgalo y ábrelo en el navegador.
+- notas-laboratorio-2.txt:  este reporte.
